@@ -11660,12 +11660,16 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
 </script>
 <!-- KANPAI MOD MENU START — 作者外掛控制台，刪掉這段即可還原 -->
 <script>
-/* 乾杯！居酒屋 — 作者專用「外掛控制台」 v7
+/* 乾杯！居酒屋 — 作者專用「外掛控制台」 v9
    七家店全玩法外掛（含月影酒吧調酒）、排行榜自訂分數直接發包寫入雲端公共榜、
-   遊戲廳六個小遊戲全套修改、缺圖自動修復。
-   v7：修 auth/unauthorized-domain —— 自訂網域不在 Firebase Authorized domains 時
-   OAuth 登入必失敗；改走 signInAnonymously（不檢查網域白名單）+ RTDB 直發包，
-   並把遊戲原本「請回報作者」的死路彈窗換成具體解法。
+   遊戲廳六個小遊戲全套修改。
+   v7：修 auth/unauthorized-domain，改走匿名連線 + RTDB 直發包。
+   v8 把圖片改壞了，v9 修正：開機零改動、先實測本機 img/、只有本機真的缺圖
+   且遠端實測連得上才改寫，並提供一鍵還原；不再動遊戲的 const 表格。
+   v9 另加：在控制台直接用信箱＋密碼登入自己的 Firebase 帳號
+   （signInWithEmailAndPassword，不碰 OAuth / Authorized domains），
+   並接管遊戲的「用 Google 登入」按鈕，不再跳到 invalid action 白頁。
+   密碼只交給 Firebase SDK，不儲存、不外傳、用完即清。
    用法：把這段腳本放在 index.html 的 body 結尾前即可。 */
 (function () {
   'use strict';
@@ -11673,7 +11677,19 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
   var LS = 'kanpai-mod-cfg-v2';
   var LS_MAN = 'kanpai-mod-lbman-v1';
   var LS_IMG = 'kanpai-mod-imgbase-v1';
-  var IMG_DEF = 'https://harrychu0201-web.github.io/kanpai-izakaya/img/';
+  var LS_UIBASE = 'kanpai-mod-uibase-v1';
+  /* 圖庫候選：本機優先，其次原站專案目錄（index.html 的 ld+json 就寫在 /kanpai-izakaya/），
+     最後才是原站根目錄。每個候選用多張圖實測，不是猜路徑。 */
+  var UI_LOCAL = './img/';
+  var UI_CANDS = [
+    'https://harrychu0201-web.github.io/kanpai-izakaya/img/',
+    'https://harrychu0201-web.github.io/img/'
+  ];
+  var UI_PROBES = ['home-d5c6eadf.webp', 'logo-9e60dada.webp', 'art-beermug-1.webp'];
+  var UI_BASE = '';
+  var UI_ON = false;   /* 關鍵：預設關。開機完全不改遊戲的任何路徑 */
+  var UI_STATE = '🖼️ 未啟用：保持原圖相對路徑（不會動你的畫面）';
+  function uiNorm(b) { b = String(b || '').trim(); return b && !/\/$/.test(b) ? b + '/' : b; }
   var DEF = {
     money: false, free: false, patience: false, noCD: false, unlock: false,
     autoSpawn: false, autoServe: false, autoGoal: false, autoRob: false,
@@ -11686,7 +11702,7 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
     manUid: '',           /* 幫帳號 bug 的玩家補登：填對方 uid；留空＝手動登錄節點 */
     manAll: false,        /* 一次寫進全部六個榜 */
     barPerfect: false,    /* 月影酒吧：每一步評分永遠滿分 */
-    imgBase: 'https://harrychu0201-web.github.io/kanpai-izakaya/img/',
+    imgBase: '',          /* 留空＝自動偵測正版圖庫；也可手動指定 */
     remember: false
   };
   var CFG = {};
@@ -11705,8 +11721,10 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
   } catch (e) {}
   try {
     var ib = localStorage.getItem(LS_IMG);
-    if (ib !== null) CFG.imgBase = ib;   /* 有設定過（含刻意留空）就照用，否則用官方圖庫 */
+    if (ib !== null) CFG.imgBase = ib;   /* 有設定過（含刻意留空）就照用 */
   } catch (e) {}
+  /* v9：開機不預填任何遠端網址，也不因上次快取就自動改寫；
+     一切等實測通過才設定 UI_BASE 並把 UI_ON 打開。 */
   try {
     var mn = JSON.parse(localStorage.getItem(LS_MAN) || '{}');
     if (mn && mn.key) {
@@ -12479,7 +12497,11 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
   /* 免登入連線：已登入就用原 uid；否則匿名登入（不碰 OAuth，不會觸發網域白名單） */
   async function manAnon() {
     var me = manUser();
-    if (me && me.uid) { MAN_ANON = me.uid; return me.uid; }
+    if (me && me.uid) {
+      MAN_ANON = me.uid;
+      if (!MAN_TOKEN) { try { var tk = await manCurrentToken(); if (tk) MAN_TOKEN = tk; } catch (e) {} }
+      return me.uid;
+    }
     if (MAN_ANON) return MAN_ANON;
     var fa = await manImport(MAN_B + 'firebase-app.js'),
         au = await manImport(MAN_B + 'firebase-auth.js');
@@ -12559,6 +12581,91 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
       else say('🔌 連線失敗：' + c + '；仍可按「寫入雲端」直接發包，不會再彈 OAuth 登入失敗');
     }
     render();
+  }
+
+  /* ---------- 🔐 用自己的帳號登入（信箱＋密碼） ----------
+     你要的是「在外掛裡直接打帳號密碼就登入自己的帳號」，不要遊戲那顆 Google 登入。
+     signInWithEmailAndPassword 是直接向 Firebase Auth 發 REST，不做 OAuth 跳轉，
+     也不檢查 Authorized domains，所以不會再出現「The requested action is invalid.」白頁。
+     密碼只交給 Firebase SDK：不寫 localStorage、不進 CFG、不傳到別的地方，
+     按完（成功或失敗）立刻清空輸入框。 */
+  var AUTH_EMAIL = '';
+  async function manCurrentToken() {
+    try {
+      var fa = await manImport(MAN_B + 'firebase-app.js'),
+          au = await manImport(MAN_B + 'firebase-auth.js');
+      var u = au.getAuth(fa.getApp()).currentUser;
+      if (u) return await u.getIdToken();
+    } catch (e) {}
+    return '';
+  }
+  async function authCtx() {
+    var fa = await manImport(MAN_B + 'firebase-app.js'),
+        au = await manImport(MAN_B + 'firebase-auth.js');
+    var app;
+    try { app = fa.getApp(); }
+    catch (e) {
+      try { if (typeof cloudInit === 'function') await cloudInit(); } catch (e2) {}
+      try { app = fa.getApp(); } catch (e3) { throw new Error('Firebase 尚未初始化，請連線後重試'); }
+    }
+    return { au: au, auth: au.getAuth(app) };
+  }
+  function authTip(e) {
+    var c = String((e && (e.code || e.message)) || e);
+    if (/operation-not-allowed/i.test(c)) return 'Firebase 沒啟用「電子郵件/密碼」：主控台 → Authentication → Sign-in method → Email/Password 啟用（這要到主控台開，前端改不了）';
+    if (/invalid-email/i.test(c)) return '信箱格式不對';
+    if (/weak-password|missing-password/i.test(c)) return '密碼至少 6 位';
+    if (/user-not-found|wrong-password|invalid-credential/i.test(c)) return '帳號或密碼不對；還沒帳號請按「📝 註冊」';
+    if (/email-already-in-use/i.test(c)) return '這個信箱已註冊，改按「🔐 登入」';
+    if (/too-many-requests/i.test(c)) return '嘗試太多次，稍後再試';
+    if (/network-request-failed/i.test(c)) return '連不上 Firebase，檢查網路';
+    if (/unauthorized-domain/i.test(c)) return '信箱登入不該出現網域錯誤，若看到請回報';
+    return c.slice(0, 60);
+  }
+  async function manAuth(mode) {
+    var emEl = document.getElementById('kpcAuthEmail'), pwEl = document.getElementById('kpcAuthPass');
+    var em = String((emEl && emEl.value) || '').trim();
+    var pw = String((pwEl && pwEl.value) || '');
+    if (em) AUTH_EMAIL = em;
+    try {
+      var c = await authCtx();
+      if (mode === 'out') {
+        await c.au.signOut(c.auth);
+        MAN_TOKEN = ''; MAN_ANON = '';
+        try { if (typeof cloudUser === 'function') cloudUser(null); } catch (e) {}
+        if (pwEl) pwEl.value = '';
+        say('🚪 已登出'); render(); return;
+      }
+      if (!em || !pw) { say('🔐 請填信箱與密碼'); return; }
+      var cred = mode === 'up'
+        ? await c.au.createUserWithEmailAndPassword(c.auth, em, pw)
+        : await c.au.signInWithEmailAndPassword(c.auth, em, pw);
+      var u = cred && cred.user;
+      if (!u) throw new Error('沒有回傳使用者');
+      try { MAN_TOKEN = await u.getIdToken(); } catch (e) { MAN_TOKEN = ''; }
+      MAN_ANON = u.uid;
+      try { if (typeof cloudUser === 'function') cloudUser({ uid: u.uid, name: em.split('@')[0], photo: '', email: em.toLowerCase() }); }
+      catch (e) {}
+      if (pwEl) pwEl.value = '';   /* 密碼用完立刻清掉 */
+      say('🔐 已用自己的帳號' + (mode === 'up' ? '註冊並登入' : '登入') + '：' + em +
+          '（uid ' + u.uid.slice(0, 8) + '）');
+      render();
+    } catch (e) {
+      if (pwEl) pwEl.value = '';   /* 失敗也不留密碼 */
+      say('🔐 ' + (mode === 'up' ? '註冊' : '登入') + '失敗：' + authTip(e));
+    }
+  }
+  /* 遊戲的「用 Google 登入」與重試都走 cloudLogin / loginChoose，
+     把它們導到 MOD 的信箱密碼登入，就不會再跳到 Firebase 的 invalid action 白頁 */
+  function patchCloudLogin() {
+    var open = function () {
+      try { if (typeof panel !== 'undefined' && panel) { panel.hidden = false; render(); } } catch (e) {}
+      try { var el = document.getElementById('kpcAuthEmail'); if (el && el.focus) el.focus(); } catch (e) {}
+      say('🔐 已改用 MOD 的信箱＋密碼登入（不走 Google OAuth，不會再跳 invalid action）');
+      return Promise.resolve();
+    };
+    try { if (typeof window.cloudLogin === 'function') window.cloudLogin = open; } catch (e) {}
+    try { if (typeof window.loginChoose === 'function') window.loginChoose = open; } catch (e) {}
   }
   async function manPublish() {
     var name = String((document.getElementById('kpcManName') || {}).value || CFG.manName || '')
@@ -12640,85 +12747,278 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
     say('🏅 已清除手動登錄，恢復真實榜');
   }
 
-  /* ---------- 圖片：缺圖自動修復 ----------
-     遊戲引用了 img/ 資料夾裡 163 張 .webp，單檔交付時資料夾不在，
-     瀏覽器就會顯示藍色 ?。這裡在 error 時改成內建 SVG 佔位圖；
-     若填了「原圖網址前綴」，會先改用那個網址重試，原圖放回去就自動顯示。 */
-  function phSVG(name) {
-    var e = '🍶', label = '';
-    if (/logo/.test(name)) { e = '🏮'; label = '乾杯！居酒屋'; }
-    else if (/home/.test(name)) { e = '🏮'; label = '巷子裡的小居酒屋'; }
-    else if (/-(ok|happy|worry|angry|walk)/.test(name)) e = '🙂';
-    else if (/staff|girl|boy|kid|oji/.test(name)) e = '🧑‍🍳';
-    else if (/grill|fryer|kitchen|pan|pot|tray|bowl|board|box|tap/.test(name)) e = '🍳';
-    else if (/karaage|negima|tsukune|maguro|salmon|tai|rice|tea|edamame|sake|beer/.test(name)) e = '🍢';
-    else if (/guide/.test(name)) e = '💬';
-    else if (/yatai|bg-/.test(name)) e = '🏮';
-    var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240">' +
-      '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3a2110"/>' +
-      '<stop offset="1" stop-color="#1d1209"/></linearGradient></defs>' +
-      '<rect width="240" height="240" fill="url(#g)"/>' +
-      '<rect x="6" y="6" width="228" height="228" rx="18" fill="none" stroke="#d8a441" stroke-width="3" opacity=".55"/>' +
-      '<text x="120" y="128" font-size="86" text-anchor="middle">' + e + '</text>' +
-      (label ? '<text x="120" y="186" font-size="17" fill="#f0d9a8" text-anchor="middle" font-family="sans-serif">' + label + '</text>' : '') +
-      '</svg>';
-    return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  /* ---------- 🖼️ 正版 UI 圖庫 v9：開機零改動，實測過才動 ----------
+     上次 v8 反而把畫面弄更糟的真正原因：不管本機 img/ 在不在，
+     開機就把所有相對路徑改成「原站根目錄」的絕對網址，而那個網址沒先驗証，
+     結果連原本能顯示的圖都被改成連不上的網址 → 整片空白＋藍色 ?。
+     這版規則很硬：
+     ① 開機完全不掛鉤、不改任何路徑、不預填網址 ── 保證不會比原版差。
+     ② 先實測本機 img/；本機正常就什麼都不做（圖一的狀態原樣保留）。
+     ③ 只有本機真的連不上、且遠端候選實測真的連得上，才啟用改寫。
+     ④ 任何失敗都維持關閉；「↩️ 還原」可把已改的絕對網址改回 img/。
+     ⑤ 不再改遊戲的 const 表格（那是不可還原的），只靠 DOM 出口攔截。 */
+  function uiRewrite(u) {
+    if (!UI_ON || typeof u !== 'string' || !u || !UI_BASE) return u;
+    var v = u.trim();
+    if (/^(data:|blob:|about:|javascript:)/i.test(v)) return v;
+    /* ~ov/ 是美術工坊的本機覆蓋圖，走 Cache API，不能改成遠端 */
+    var m = /^(?:\.\/)?img\/(?!~ov\/)(.+)$/i.exec(v);
+    if (m) return UI_BASE + m[1];
+    return v;
   }
-  function imgFallback(im) {
+  function uiRewriteHTML(h) {
+    if (!UI_ON || typeof h !== 'string' || !UI_BASE) return h;
+    return h
+      .replace(/(\b(?:src|href|data-src|srcset|xlink:href)\s*=\s*["'])\s*(?:\.\/)?img\/(?!~ov\/)/gi,
+        function (all, p) { return p + UI_BASE; })
+      .replace(/url\(\s*(["']?)\s*(?:\.\/)?img\/(?!~ov\/)/gi,
+        function (all, q) { return 'url(' + q + UI_BASE; });
+  }
+  function uiRewriteAttr(n, v) {
+    if (!UI_ON || typeof v !== 'string' || !UI_BASE) return v;
+    return /^style$/i.test(n) ? uiRewriteHTML(v) : uiRewrite(v);
+  }
+  function uiUnrewrite(v) {
+    if (!UI_BASE || typeof v !== 'string') return v;
+    return v.split(UI_BASE).join('img/');
+  }
+  var UI_HOOKED = false;
+  function uiHook() {
+    if (UI_HOOKED) return;
+    UI_HOOKED = true;
     try {
-      if (!im || im.tagName !== 'IMG' || im.dataset.kpcDone) return;
-      var src = im.getAttribute('src') || '';
-      if (src.indexOf('data:') === 0) { im.dataset.kpcDone = '1'; return; }
-      var file = src.split('/').pop().split('?')[0];
-      if (!/\.(webp|png|jpe?g|gif|svg)$/i.test(file)) return;
-      if (!im.dataset.kpcOrig) im.dataset.kpcOrig = src;
-      if (CFG.imgBase && !im.dataset.kpcTried) {
-        im.dataset.kpcTried = '1';
-        var base = CFG.imgBase.trim();
-        if (!/\/$/.test(base)) base += '/';
+      var E = (typeof Element !== 'undefined') ? Element : null;
+      if (E) {
+        var d = Object.getOwnPropertyDescriptor(E.prototype, 'innerHTML');
+        if (d && d.set) Object.defineProperty(E.prototype, 'innerHTML', {
+          configurable: true, enumerable: d.enumerable,
+          get: function () { return d.get.call(this); },
+          set: function (v) { try { v = uiRewriteHTML(v); } catch (e) {} return d.set.call(this, v); }
+        });
+        var sa = E.prototype.setAttribute;
+        E.prototype.setAttribute = function (n, v) {
+          try { v = uiRewriteAttr(n, v); } catch (e) {}
+          return sa.call(this, n, v);
+        };
+      }
+      /* JS 直接寫 el.style.background='url(img/…)' 不會觸發 attribute mutation，
+         這裡把樣式屬性的 setter 也包起來（和菓子屋 3D 背景就是這樣寫的） */
+      var SD = window.CSSStyleDeclaration;
+      if (SD) {
+        ['background', 'backgroundImage'].forEach(function (p) {
+          try {
+            var sd = Object.getOwnPropertyDescriptor(SD.prototype, p);
+            if (!sd || !sd.set) return;
+            Object.defineProperty(SD.prototype, p, {
+              configurable: true, enumerable: sd.enumerable, get: sd.get,
+              set: function (v) { try { v = uiRewriteHTML(String(v)); } catch (e) {} return sd.set.call(this, v); }
+            });
+          } catch (e) {}
+        });
+        try {
+          var sp = SD.prototype.setProperty;
+          SD.prototype.setProperty = function (n, v, pr) {
+            try { if (typeof v === 'string') v = uiRewriteHTML(v); } catch (e) {}
+            return sp.call(this, n, v, pr);
+          };
+        } catch (e) {}
+      }
+      ['HTMLImageElement', 'HTMLScriptElement', 'HTMLSourceElement'].forEach(function (nm) {
+        var P = window[nm]; if (!P) return;
+        ['src', 'srcset'].forEach(function (p) {
+          var dd = Object.getOwnPropertyDescriptor(P.prototype, p);
+          if (!dd || !dd.set) return;
+          Object.defineProperty(P.prototype, p, {
+            configurable: true, enumerable: dd.enumerable, get: dd.get,
+            set: function (v) { try { v = uiRewrite(v); } catch (e) {} return dd.set.call(this, v); }
+          });
+        });
+      });
+    } catch (e) {}
+  }
+  /* v9 不再改遊戲的 const 表格：那些是頂層 const 物件的屬性，改了就回不去。
+     所有素材最後都會進 innerHTML / setAttribute / src / style，攔這幾個出口就夠。 */
+  function uiFixCSS(restore) {
+    try {
+      var ss = document.styleSheets;
+      for (var i = 0; i < ss.length; i++) {
+        var rules; try { rules = ss[i].cssRules; } catch (e) { continue; }
+        if (!rules) continue;
+        for (var j = 0; j < rules.length; j++) {
+          var r = rules[j]; if (!r || !r.style) continue;
+          var t = r.style.cssText;
+          if (restore) { if (t.indexOf(UI_BASE) >= 0) r.style.cssText = uiUnrewrite(t); }
+          else if (/url\(\s*["']?\s*(?:\.\/)?img\//i.test(t)) r.style.cssText = uiRewriteHTML(t);
+        }
+      }
+    } catch (e) {}
+  }
+  function uiFixEl(el, restore) {
+    try {
+      if (!el || el.nodeType !== 1 || !el.getAttribute) return;
+      ['src', 'href', 'data-src', 'srcset', 'xlink:href', 'style'].forEach(function (n) {
+        var v = el.getAttribute(n); if (!v) return;
+        var w = restore ? uiUnrewrite(v) : uiRewriteAttr(n, v);
+        if (w !== v) el.setAttribute(n, w);
+      });
+      /* 舊版自繪佔位圖：還原成正版網址，不再讓 emoji 污染畫面 */
+      if (!restore && el.tagName === 'IMG') {
+        var s = el.getAttribute('src') || '';
+        if (/^data:image\/svg\+xml/i.test(s) && el.dataset) {
+          var orig = el.dataset.kpcOrig || '';
+          var file = orig ? orig.split('/').pop().split('?')[0] : '';
+          if (file) el.setAttribute('src', UI_BASE + file);
+          delete el.dataset.kpcDone; delete el.dataset.kpcTried;
+        }
+      }
+    } catch (e) {}
+  }
+  function uiFixTree(root, restore) {
+    try {
+      if (!root) return;
+      if (root.nodeType === 1) uiFixEl(root, restore);
+      if (root.querySelectorAll) {
+        var a = root.querySelectorAll('*');
+        for (var i = 0; i < a.length; i++) uiFixEl(a[i], restore);
+      }
+    } catch (e) {}
+  }
+  function uiRepairAll() {
+    if (!UI_ON) return;
+    uiFixCSS(false);
+    try { uiFixTree(document.documentElement || document.body, false); } catch (e) {}
+    try { uiFixTree(document.body, false); } catch (e) {}
+  }
+  /* 一鍵還原：把已改寫的絕對網址全部改回相對 img/，並關掉改寫 */
+  function uiRestoreAll() {
+    /* 先關掉改寫，否則 setAttribute 鉤子會把剛改回的 img/ 又改成絕對網址 */
+    UI_ON = false;
+    if (UI_BASE) {
+      uiFixCSS(true);
+      try { uiFixTree(document.documentElement || document.body, true); } catch (e) {}
+      try { uiFixTree(document.body, true); } catch (e) {}
+    }
+    UI_BASE = '';
+    try { if (UI_MO) UI_MO.disconnect(); } catch (e) {}
+    UI_STATE = '↩️ 已還原：全部改回原本的相對 img/ 路徑';
+  }
+  var UI_MO = null;
+  function uiObserveStart() {
+    try {
+      if (UI_MO) UI_MO.observe(document.documentElement || document.body,
+        { childList: true, subtree: true, attributes: true,
+          attributeFilter: ['src', 'href', 'data-src', 'srcset', 'xlink:href', 'style'] });
+    } catch (e) {}
+  }
+  function uiObserve() {
+    try {
+      if (UI_MO || typeof MutationObserver === 'undefined') return;
+      UI_MO = new MutationObserver(function (ms) {
+        if (!UI_ON) return;
+        UI_MO.disconnect();
+        try {
+          for (var i = 0; i < ms.length; i++) {
+            var m = ms[i];
+            if (m.type === 'attributes') uiFixEl(m.target);
+            else if (m.addedNodes) for (var j = 0; j < m.addedNodes.length; j++) uiFixTree(m.addedNodes[j]);
+          }
+        } catch (e) {}
+        uiObserveStart();
+      });
+      uiObserveStart();
+    } catch (e) {}
+  }
+  /* 用多張圖實測一個圖庫是否真的能載；任何一張成功就算連得上 */
+  function uiProbeOne(base, file) {
+    return new Promise(function (res) {
+      try {
+        var im = new Image(), done = false, t;
+        var fin = function (ok) { if (done) return; done = true; clearTimeout(t); res(ok); };
+        t = setTimeout(function () { try { im.src = ''; } catch (e) {} fin(false); }, 2200);
+        im.onload = function () { fin(true); };
+        im.onerror = function () { fin(false); };
         im.src = base + file;
-        return;
-      }
-      im.dataset.kpcDone = '1';
-      im.src = phSVG(file);
-    } catch (e) {}
+      } catch (e) { res(false); }
+    });
   }
-  function scanImgs() {
-    try {
-      var a = document.images;
-      for (var i = 0; i < a.length; i++) {
-        var im = a[i];
-        if (im.complete && !im.naturalWidth) imgFallback(im);
-      }
-    } catch (e) {}
+  async function uiProbeBase(base) {
+    var rs = await Promise.all(UI_PROBES.map(function (f) { return uiProbeOne(base, f); }));
+    return rs.some(Boolean);
   }
-  document.addEventListener('error', function (e) { if (e.target && e.target.tagName === 'IMG') imgFallback(e.target); }, true);
-  function imgApply() {
+  /* 回傳 {mode:'local'|'remote'|'fail', base}；local 代表不需要改寫 */
+  async function uiDetect() {
+    if (await uiProbeBase(UI_LOCAL)) return { mode: 'local', base: '' };
+    var list = [];
+    if (CFG.imgBase && CFG.imgBase.trim()) list.push(uiNorm(CFG.imgBase.trim()));
+    UI_CANDS.forEach(function (b) { if (list.indexOf(b) < 0) list.push(b); });
+    for (var i = 0; i < list.length; i++) {
+      if (await uiProbeBase(list[i])) return { mode: 'remote', base: list[i] };
+    }
+    return { mode: 'fail', base: '' };
+  }
+  function uiApplyResult(res, quiet) {
+    if (res.mode === 'local') {
+      /* 本機圖庫正常：什麼都不做，這正是圖一的狀態 */
+      uiRestoreAll();
+      UI_STATE = '✅ 本機 img/ 正常，保持原圖（不需修復）';
+    } else if (res.mode === 'remote') {
+      UI_BASE = res.base; UI_ON = true;
+      try { localStorage.setItem(LS_UIBASE, UI_BASE); } catch (e) {}
+      uiHook(); uiRepairAll(); uiObserve();
+      UI_STATE = '✅ 已修復：全部素材指回 ' + UI_BASE;
+    } else {
+      uiRestoreAll();
+      UI_STATE = '❌ 找不到可用圖庫，已保持原圖路徑（畫面不會變更糟）';
+    }
+    render();
+    if (!quiet) {
+      say(res.mode === 'local' ? '🖼️ 本機 img/ 正常，不需修復，畫面保持原樣'
+        : res.mode === 'remote' ? '🖼️ 已實測連上 ' + UI_BASE + '，全部 UI 指回正版素材'
+        : '🖼️ 三個候選都連不上，已保持原圖，不亂改');
+    }
+  }
+  /* 開機：非同步實測，local 就完全不動；remote 才掛鉤。绝不先改再验証 */
+  async function uiInit() {
+    try { var res = await uiDetect(); uiApplyResult(res, true); }
+    catch (e) { uiRestoreAll(); UI_STATE = '❌ 偵測失敗，已保持原圖'; render(); }
+  }
+  async function uiFixNow() {
+    say('🔄 重新實測中…（本機優先，連不上才改用遠端）');
+    uiRestoreAll();
+    var res = await uiDetect();
+    uiApplyResult(res, false);
+  }
+  async function imgRestore() {
+    uiRestoreAll(); render();
+    say('↩️ 已還原成原本的相對 img/ 路徑，不再改寫任何網址');
+  }
+  async function imgApply() {
     var inp = document.getElementById('kpcImgBase');
     CFG.imgBase = String((inp && inp.value) || '').trim();
     try { localStorage.setItem(LS_IMG, CFG.imgBase); } catch (e) {}
     persist();
-    try {
-      var a = document.images;
-      for (var i = 0; i < a.length; i++) {
-        var im = a[i];
-        if (im.dataset.kpcDone || im.dataset.kpcTried) { delete im.dataset.kpcDone; delete im.dataset.kpcTried; }
-        var src = im.getAttribute('src') || '';
-        if (src.indexOf('data:') === 0) {
-          /* 換回原始相對路徑再走一次正常流程 */
-          var orig = im.dataset.kpcOrig;
-          if (orig) im.src = orig;
-        } else if (src.indexOf('img/') >= 0) {
-          im.dataset.kpcOrig = src;
-          im.src = src + (src.indexOf('?') >= 0 ? '&' : '?') + 'kpc=' + Date.now();
-        }
-      }
-      setTimeout(scanImgs, 400);
-      setTimeout(scanImgs, 1400);
-    } catch (e) {}
-    say(CFG.imgBase ? '🖼️ 已套用原圖網址，重新載入圖片中' : '🖼️ 已清除網址，改用內建佔位圖');
-    render();
+    await uiFixNow();
   }
+  /* 只在「已啟用改寫」時才對極少數漏網破圖換另一個候選，不再塞自繪佔位圖 */
+  document.addEventListener('error', function (e) {
+    try {
+      var im = e.target;
+      if (!UI_ON || !im || im.tagName !== 'IMG' || !UI_BASE || !im.dataset) return;
+      var s = im.getAttribute('src') || '';
+      if (/^data:/i.test(s) || im.dataset.kpcUiTry) return;
+      if (s.indexOf(UI_BASE) < 0) return;
+      im.dataset.kpcUiTry = '1';
+      var file = s.split('/').pop().split('?')[0];
+      var alt = UI_CANDS.filter(function (b) { return b !== UI_BASE; })[0];
+      if (alt && file) im.setAttribute('src', alt + file);
+    } catch (er) {}
+  }, true);
+  window.__KPC_UI__ = {
+    html: uiRewriteHTML, url: uiRewrite, repair: uiRepairAll, restore: uiRestoreAll,
+    detect: uiDetect, base: function () { return UI_BASE; },
+    on: function () { return UI_ON; }, hook: uiHook,
+    local: UI_LOCAL, cands: UI_CANDS
+  };
 
   /* ---------- UI ---------- */
   var CSS = [
@@ -12864,7 +13164,7 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
   fab.innerHTML = '<span class="kpc-i">⚡</span><span class="kpc-t">MOD</span>';
   var panel = document.createElement('div');
   panel.id = 'kpcPanel'; panel.hidden = true;
-  panel.innerHTML = '<div class="kpc-hd"><b>乾杯外掛控制台<small>KANPAI MOD MENU · v7 · DOMAIN FIX</small></b>' +
+  panel.innerHTML = '<div class="kpc-hd"><b>乾杯外掛控制台<small>KANPAI MOD MENU · v9 · SAFE UI + LOGIN</small></b>' +
     '<button class="kpc-x" data-k="close" type="button">✕</button></div>' +
     '<div class="kpc-st" id="kpcStat">載入中…</div><div class="kpc-bd" id="kpcBody"></div>';
   try { document.body.appendChild(fab); document.body.appendChild(panel); } catch (e) {}
@@ -12946,24 +13246,45 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
             fmtVal(CFG.manTab, CFG.manScore) + '，本機第 ' + CFG.manRank + ' 名' : '未設定') +
           '。列表只顯示前 50 名。</span>';
       })();
-    h += '<div class="kpc-gh">🖼️ 圖片修復</div>' +
-      '<span class="kpc-ds">已預設官方圖庫網址，破圖會自動從那裡重新載入（你給的正常首頁圖就是這組）。' +
-      '若還是出不來，把網址清空就改用內建佔位圖。</span>' +
-      '<div class="kpc-rk"><input id="kpcImgBase" type="text" placeholder="https://…/img/（留空用佔位圖）" ' +
+    h += '<div class="kpc-gh">🔐 用自己的帳號登入（信箱＋密碼）</div>' +
+      '<span class="kpc-ds">直接打帳號密碼登入<b>你自己的帳號</b>，不走遊戲那顆 Google 登入、' +
+      '不開跳轉視窗，所以不會再變成「The requested action is invalid.」白頁，' +
+      '也不受 Authorized domains 影響。<br>' +
+      '密碼只交給 Firebase Auth，<b>不寫入任何儲存、不傳到別處</b>，按完立刻清空。</span>' +
+      '<div class="kpc-rk"><input id="kpcAuthEmail" type="email" inputmode="email" autocomplete="username" ' +
+      'placeholder="信箱" value="' + String(AUTH_EMAIL).replace(/"/g, '&quot;') + '"></div>' +
+      '<div class="kpc-rk"><input id="kpcAuthPass" type="password" autocomplete="current-password" ' +
+      'placeholder="密碼（至少 6 位）"></div>' +
+      '<div class="kpc-rk"><button class="kpc-b grow" data-k="authIn" type="button">🔐 登入</button>' +
+      '<button class="kpc-b grow" data-k="authUp" type="button">📝 註冊</button>' +
+      '<button class="kpc-b grow" data-k="authOut" type="button">🚪 登出</button></div>' +
+      '<span class="kpc-ds">目前：' + (me ? '已登入 <b>' + esc(String(me.email || me.uid).slice(0, 26)) + '</b>' : '未登入') +
+      '。需要 Firebase 專案啟用「Email/Password」登入方式；沒啟用會明確回報 ' +
+      'auth/operation-not-allowed，這要到主控台開，前端改不了。' +
+      '遊戲原本的作者功能仍看帳號信箱是否為作者信箱。' +
+      '點遊戲右上角的「用 Google 登入」也會自動改開這個面板。</span>';
+    h += '<div class="kpc-gh">🖼️ 正版 UI 圖庫（預設不動你的畫面）</div>' +
+      '<span class="kpc-ds">' + esc(UI_STATE) + (UI_BASE ? '　<b>' + esc(UI_BASE) + '</b>' : '') + '<br>' +
+      '上一版把原本能顯示的圖也改成沒驗証過的遠端網址，才會越修越糟。這版：<b>開機完全不改任何路徑</b>；' +
+      '先實測本機 <b>img/</b>，正常就什麼都不做；只有本機真的缺圖、且遠端候選實測連得上，' +
+      '才把 163 張素材（SVG 內嵌 &lt;image&gt;、CSS 背景、3D .js）在源頭指回正版圖庫。' +
+      '失敗就維持原樣，絕不亂改。</span>' +
+      '<div class="kpc-rk"><button class="kpc-b grow" data-k="imgFix" type="button">🔄 實測並修復 UI</button>' +
+      '<button class="kpc-b grow" data-k="imgRestore" type="button">↩️ 還原原圖</button></div>' +
+      '<div class="kpc-rk"><input id="kpcImgBase" type="text" placeholder="自訂圖庫網址（留空＝自動實測）" ' +
       'value="' + String(CFG.imgBase).replace(/"/g, '&quot;') + '">' +
       '<button class="kpc-b" data-k="imgSet" type="button">套用</button></div>' +
-      '<span class="kpc-ds">3D 模組（暖簾街、我的店、水柱）是 4 個 .js，走相對路徑，' +
-      '要把它們放回 index.html 旁邊的 img/ 資料夾才會回來。</span>';
+      '<span class="kpc-ds">順序：本機 img/ → 自訂 → 原站 /kanpai-izakaya/img/ → 原站 /img/。' +
+      '連不上就全部保持原圖；按 ↩️ 可把已改的網址全部改回相對 img/。</span>';
     h += '<div class="kpc-gh">🚀 倍速</div><div class="kpc-sp">';
     [1, 2, 4, 8].forEach(function (n) {
       h += '<button class="kpc-s' + (CFG.speed === n ? ' on' : '') + '" data-k="speed" data-v="' + n + '" type="button">' + n + '×</button>';
     });
-    h += '</div><div class="kpc-ft">所有外掛預設關閉，要哪一項再自己開。' +
-      '「全玩法」開關對共用 R 的六家店一起生效，酒吧調酒另外有專屬開關與按鈕。' +
-      '排行榜是<b>真的發包到雲端</b>，分數由你填；被 Firebase 規則擋時會顯示真實錯誤，本機榜仍會插入同一筆。' +
-      'v7 修掉 auth/unauthorized-domain：不再用 OAuth 登入，改走匿名連線＋直發，' +
-      '原本「請回報作者」的彈窗也換成可操作的解法。' +
-      '按 ♻️ 關掉所有外掛；登錄要按 🗑 清除、圖片要留空才還原。</div>';
+    h += '</div><div class="kpc-ft">所有外掛預設關閉。' +
+      '排行榜是<b>真的發包到雲端</b>，分數由你填；被 Firebase 規則擋時會顯示真實錯誤。' +
+      'v9 修掉上一版把圖片改壞的問題（開機零改動、實測過才改、可一鍵還原），' +
+      '並加入信箱密碼直接登入自己的帳號、接管遊戲的 Google 登入按鈕。' +
+      '按 ♻️ 關掉所有外掛；登錄要按 🗑 清除、圖庫網址留空就是自動。</div>';
     body.innerHTML = h;
     updateStatus();
   }
@@ -13021,11 +13342,21 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
     if (k === 'manOpen') { manOpen(); return; }
     if (k === 'manConnect') { manConnect(); return; }
     if (k === 'imgSet') { imgApply(); return; }
+    if (k === 'imgFix') { uiFixNow(); return; }
+    if (k === 'imgRestore') { imgRestore(); return; }
+    if (k === 'authIn') { manAuth('in'); return; }
+    if (k === 'authUp') { manAuth('up'); return; }
+    if (k === 'authOut') { manAuth('out'); return; }
     if (k === 'speed') { CFG.speed = +t.dataset.v; persist(); render(); }
   });
   ['input', 'change'].forEach(function (ev) {
     panel.addEventListener(ev, function (e) {
-      if (!e.target || !e.target.id || e.target.id.indexOf('kpcMan') !== 0) return;
+      if (!e.target || !e.target.id) return;
+      var id = e.target.id;
+      if (id === 'kpcAuthEmail') { e.stopPropagation(); AUTH_EMAIL = String(e.target.value || '').trim(); return; }
+      /* 密碼欄只留在輸入框，不寫進任何變數或儲存 */
+      if (id === 'kpcAuthPass') { e.stopPropagation(); return; }
+      if (id.indexOf('kpcMan') !== 0) return;
       e.stopPropagation(); saveManInputs();
     });
   });
@@ -13056,12 +13387,14 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
   achAutoPatch();
   wrapShowLB();
   patchCloudErr();
+  patchCloudLogin();
   render();
   if (CFG.arcJackpot) applyLuck(true);
   if (CFG.barPerfect) applyBarPerfect(true);
-  scanImgs();
-  setTimeout(scanImgs, 600);
-  setTimeout(scanImgs, 1800);
+  /* 非同步實測：本機正常就完全不動；遠端可用才掛鉤改寫。開機不先改任何網址 */
+  uiInit();
+  setTimeout(function () { if (UI_ON) uiRepairAll(); }, 600);
+  setTimeout(function () { if (UI_ON) uiRepairAll(); }, 1800);
   setInterval(tick, 120);
   setInterval(updateStatus, 600);
 })();

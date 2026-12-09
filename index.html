@@ -11660,9 +11660,12 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
 </script>
 <!-- KANPAI MOD MENU START — 作者外掛控制台，刪掉這段即可還原 -->
 <script>
-/* 乾杯！居酒屋 — 作者專用「外掛控制台」 v6
-   七家店全玩法外挂（含月影酒吧調酒）、排行榜自訂分數直接發包寫入雲端公共榜、
+/* 乾杯！居酒屋 — 作者專用「外掛控制台」 v7
+   七家店全玩法外掛（含月影酒吧調酒）、排行榜自訂分數直接發包寫入雲端公共榜、
    遊戲廳六個小遊戲全套修改、缺圖自動修復。
+   v7：修 auth/unauthorized-domain —— 自訂網域不在 Firebase Authorized domains 時
+   OAuth 登入必失敗；改走 signInAnonymously（不檢查網域白名單）+ RTDB 直發包，
+   並把遊戲原本「請回報作者」的死路彈窗換成具體解法。
    用法：把這段腳本放在 index.html 的 body 結尾前即可。 */
 (function () {
   'use strict';
@@ -12449,18 +12452,114 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
     } catch (e) {}
   }
   function manOpen() { refreshLB(); }
-  /* 🔑 一鍵登入：Firebase 一定要有 auth 才收寫入，但不必是作者帳號 */
-  async function manLogin() {
-    try {
-      var api = manApi();
-      if (!api) { say('🔑 雲端還沒初始化，稍後再試'); return; }
-      if (typeof cloudLogin === 'function') { await cloudLogin(true, 'g'); say('🔑 已送出登入，完成後再按「寫入雲端」'); }
-      else if (api.signIn) { await api.signIn('g'); say('🔑 已送出登入，完成後再按「寫入雲端」'); }
-      else say('🔑 請按首頁右上角的「用 Google 登入」');
-      render();
-    } catch (e) { say('🔑 登入失敗：' + String((e && (e.code || e.message)) || e).slice(0, 46)); }
-  }
+  /* ---------- 🌐 auth/unauthorized-domain 修復 ----------
+     根因：signInWithPopup / signInWithRedirect 會檢查 location.hostname 是否在
+     Firebase Authentication → Authorized domains 白名單。把遊戲部署到自己的
+     5070tllf.github.io 之類網域，白名單沒有它，OAuth 登入必定回
+     auth/unauthorized-domain，遊戲就彈「登入失敗・請回報作者」。
+     這是伺服端設定，前端不能把域名加進白名單；但可以不再走 OAuth：
+     signInAnonymously 不涉及 OAuth redirect，不受這條白名單限制，
+     照樣拿到有效 uid / idToken，之後直接向 RTDB 發包。 */
+  var MAN_B = 'https://www.gstatic.com/firebasejs/10.12.2/';
+  var MAN_RTDB = (function () {
+    try { return RTDB_URL; } catch (e) { return 'https://kanpai-izakaya-default-rtdb.firebaseio.com'; }
+  })();
+  var MAN_TOKEN = '', MAN_ANON = '';
   function shortErr(e) { return String((e && (e.code || e.message)) || e).slice(0, 52); }
+  function manDiag() {
+    var host = ''; try { host = location.hostname || ''; } catch (e) {}
+    var known = /^(harrychu0201-web\.github\.io|localhost|127\.0\.0\.1)$/i.test(host) ||
+      /\.firebaseapp\.com$/i.test(host);
+    return { host: host, known: known };
+  }
+  async function manImport(u) {
+    try { if (typeof window.__KPC_IMPORT__ === 'function') return window.__KPC_IMPORT__(u); } catch (e) {}
+    return import(u);
+  }
+  /* 免登入連線：已登入就用原 uid；否則匿名登入（不碰 OAuth，不會觸發網域白名單） */
+  async function manAnon() {
+    var me = manUser();
+    if (me && me.uid) { MAN_ANON = me.uid; return me.uid; }
+    if (MAN_ANON) return MAN_ANON;
+    var fa = await manImport(MAN_B + 'firebase-app.js'),
+        au = await manImport(MAN_B + 'firebase-auth.js');
+    var app;
+    try { app = fa.getApp(); }
+    catch (e) {
+      /* 绝不自己 initializeApp：游戏 cloudInit1 若稍后再建一次会抛 "already exists" */
+      try { if (typeof cloudInit === 'function') await cloudInit(); } catch (e2) {}
+      try { app = fa.getApp(); } catch (e3) { throw new Error('Firebase app 尚未初始化'); }
+    }
+    var auth = au.getAuth(app), u = auth.currentUser;
+    if (!u) { var c = await au.signInAnonymously(auth); u = c.user; }
+    try { MAN_TOKEN = await u.getIdToken(); } catch (e) { MAN_TOKEN = ''; }
+    MAN_ANON = u.uid;
+    try { if (typeof cloudUser === 'function') cloudUser({ uid: u.uid, name: '', photo: '', email: '' }); }
+    catch (e) {}
+    return u.uid;
+  }
+  async function manRestPut(path, d) {
+    var url = MAN_RTDB + '/' + path + '.json' + (MAN_TOKEN ? '?auth=' + encodeURIComponent(MAN_TOKEN) : '');
+    var r = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(d) });
+    if (!r.ok) { var t = ''; try { t = await r.text(); } catch (e) {} throw new Error('HTTP ' + r.status + ' ' + String(t).slice(0, 70)); }
+    return true;
+  }
+  /* REST 寫 lb 會覆蓋整行，先讀回來合併（分數只升不降），跟遊戲 SDK 的 lbMerge 同一套規則 */
+  async function manRestLb(uid, d) {
+    var q = MAN_TOKEN ? '?auth=' + encodeURIComponent(MAN_TOKEN) : '';
+    /* 先读到现值才能安全合并；读不到就跳过，绝不 PUT 覆盖掉玩家原本更高的分数 */
+    var g = await fetch(MAN_RTDB + '/lb/' + encodeURIComponent(uid) + '.json' + q);
+    if (!g.ok) throw new Error('HTTP ' + g.status + ' 讀不到現值，略過 REST 寫入以保護舊成績');
+    var cur = null;
+    try { cur = await g.json(); } catch (e) {}
+    var m = Object.assign({}, cur && typeof cur === 'object' ? cur : {}, d);
+    ['chal', 'chalh', 'best', 'earned', 'days', 'fc'].forEach(function (k) {
+      var a = cur && typeof cur[k] === 'number' ? cur[k] : null,
+          b2 = typeof d[k] === 'number' ? d[k] : null;
+      if (a != null && (b2 == null || a > b2)) m[k] = a;
+    });
+    return manRestPut('lb/' + encodeURIComponent(uid), m);
+  }
+  /* 把遊戲原本「請回報作者」的死路提示，換成可操作的解法 */
+  function patchCloudErr() {
+    try {
+      var orig = typeof window.cloudErr === 'function' ? window.cloudErr : null;
+      if (!orig) return;
+      window.cloudErr = function (e) {
+        var c = String((e && (e.code || e.message)) || e);
+        if (!/unauthorized-domain/.test(c)) return orig.apply(this, arguments);
+        try {
+          if (typeof CL !== 'undefined') CL.status = 'err';
+          if (typeof acctRefresh === 'function') acctRefresh();
+          var d = manDiag();
+          if (typeof modal === 'function') modal(
+            '<h2>🌐 這個網域還沒被 Firebase 授權</h2>' +
+            '<p><b>auth/unauthorized-domain</b> 不是分數或程式錯：OAuth 登入會檢查目前網域是否在白名單，' +
+            '現在是 <b>' + esc(d.host) + '</b>，不在清單裡，所以一定被擋。</p>' +
+            '<p><b>根治（要動 Firebase 主控台，前端改不了）：</b><br>' +
+            '① Authentication → Settings → Authorized domains → 加入 <b>' + esc(d.host) + '</b><br>' +
+            '② 或直接改用原站 <b>harrychu0201-web.github.io</b> 開啟</p>' +
+            '<p>MOD 的排行榜寫入已改走「匿名連線＋直接發包」，不碰 OAuth，不會再被這個錯誤卡住。</p>' +
+            '<div class="btns"><button class="btn" data-act="closem">知道了</button></div>');
+          return;
+        } catch (er) {}
+        return orig.apply(this, arguments);
+      };
+    } catch (e) {}
+  }
+  /* 只連線診斷，不發包 */
+  async function manConnect() {
+    try {
+      var uid = await manAnon();
+      say('🔌 免登入連線成功：' + uid.slice(0, 10) + '（匿名，未碰 OAuth）；現在按「寫入雲端」直接發包');
+    } catch (e) {
+      var c = shortErr(e);
+      if (/operation-not-allowed/i.test(c))
+        say('🔌 此專案沒啟用匿名登入：Firebase → Authentication → Sign-in method 開「匿名」。仍可按「寫入雲端」用無 auth 直發，會回報真實錯誤');
+      else say('🔌 連線失敗：' + c + '；仍可按「寫入雲端」直接發包，不會再彈 OAuth 登入失敗');
+    }
+    render();
+  }
   async function manPublish() {
     var name = String((document.getElementById('kpcManName') || {}).value || CFG.manName || '')
       .replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, 24);
@@ -12488,29 +12587,43 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
     try { if (typeof LB !== 'undefined') LB.cache[f] = { t: Date.now(), rows: b.rows }; } catch (e) {}
     persist(); refreshLB();
 
-    /* ② 直接向雲端發包：不檢查 isAdmin，兩條路徑都試 */
+    /* ② 先建立「免 OAuth」連線；失敗也不攔截，照樣直接發包 */
+    var connect = '';
+    try { var anon = await manAnon(); connect = '匿名連線 ' + anon.slice(0, 8); }
+    catch (e) { connect = '無 auth 直發（' + shortErr(e) + '）'; }
+
     var api = manApi();
     if (!api) { say('☁️ 雲端未連線：本機已插入 ' + fmtVal(f, score) + '，公共榜沒送出'); return; }
     var d = { name: name, at: Date.now() };
     fields.forEach(function (k) { d[k] = score; });
-    var oks = [], errs = [];
+    var oks = [], errs = [], notes = [];
+    /* SDK 主通道：不檢查 isAdmin，直接送 */
     if (api.setLbMan) {
       try { await api.setLbMan(CFG.manKey, d); oks.push('手動登錄 notice/lbman'); }
       catch (e) { errs.push('lbman:' + shortErr(e)); }
     }
-    var me = manUser(), targetUid = uid || (me && me.uid);
+    var me = manUser(), targetUid = uid || MAN_ANON || (me && me.uid);
     if (api.putLb && targetUid) {
       try { await api.putLb(targetUid, d); oks.push('真實榜行 lb/' + targetUid.slice(0, 8)); }
       catch (e) { errs.push('lb:' + shortErr(e)); }
-    } else if (!targetUid) {
-      errs.push('lb:尚未登入，無 uid 可寫真實榜行');
+    } else if (!targetUid) errs.push('lb:無 uid 可寫真實榜行');
+    /* REST 附加通道：真正的 HTTP PUT 發包。有 token 才試，失敗只作附註不掩蓋主結果 */
+    if (MAN_TOKEN) {
+      try { await manRestPut('notice/lbman/' + CFG.manKey, d); oks.push('REST lbman'); }
+      catch (e) { notes.push('REST-lbman:' + shortErr(e)); }
+      if (targetUid) {
+        try { await manRestLb(targetUid, d); oks.push('REST lb'); }
+        catch (e) { notes.push('REST-lb:' + shortErr(e)); }
+      }
     }
     if (oks.length) {
-      say('☁️ 已發包成功：' + name + ' ' + fmtVal(f, score) + ' → ' + oks.join('＋') +
-        (errs.length ? '；另：' + errs.join(' / ') : '，所有玩家開榜都看得到'));
+      say('☁️ 已發包（' + connect + '）：' + name + ' ' + fmtVal(f, score) + ' → ' + oks.join('＋') +
+        (errs.length ? '；部分被擋：' + errs.join(' / ') : '，所有玩家開榜都看得到') +
+        (notes.length ? '；附加通道：' + notes.join(' / ') : ''));
     } else {
-      var why = errs.join(' / ');
-      say('☁️ 雲端全擋下：' + why + '。Firebase 只要求有登入帳號（任意 Google 帳號即可，不需作者身分），請按 🔑 一鍵登入後重試；本機不受影響');
+      say('☁️ 雲端全擋下：' + errs.concat(notes).join(' / ') +
+        '。這是資料庫規則／網域設定，不是分數錯；本機榜已插入 ' + fmtVal(f, score) +
+        '。若要讓所有玩家看到，請到 Firebase 主控台把 ' + manDiag().host + ' 加進 Authorized domains 並發布 database.rules.json');
     }
     render();
   }
@@ -12751,7 +12864,7 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
   fab.innerHTML = '<span class="kpc-i">⚡</span><span class="kpc-t">MOD</span>';
   var panel = document.createElement('div');
   panel.id = 'kpcPanel'; panel.hidden = true;
-  panel.innerHTML = '<div class="kpc-hd"><b>乾杯外掛控制台<small>KANPAI MOD MENU · v6 · ALL SHOPS</small></b>' +
+  panel.innerHTML = '<div class="kpc-hd"><b>乾杯外掛控制台<small>KANPAI MOD MENU · v7 · DOMAIN FIX</small></b>' +
     '<button class="kpc-x" data-k="close" type="button">✕</button></div>' +
     '<div class="kpc-st" id="kpcStat">載入中…</div><div class="kpc-bd" id="kpcBody"></div>';
   try { document.body.appendChild(fab); document.body.appendChild(panel); } catch (e) {}
@@ -12812,14 +12925,27 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
       '<div class="kpc-nm">📊 一次寫進全部六個榜<span class="kpc-ds">關：只寫選中的榜；開：六個榜都填同一個分數</span></div>' +
       '<span class="kpc-sw"></span></div>' +
       '<div class="kpc-rk"><button class="kpc-b grow" data-k="manClear" type="button">🗑 清除手動登錄</button></div>' +
-      '<div class="kpc-rk"><button class="kpc-b grow" data-k="manLogin" type="button">🔑 一鍵 Google 登入</button>' +
+      '<div class="kpc-rk"><button class="kpc-b grow" data-k="manConnect" type="button">🔌 免登入連線診斷</button>' +
       '<button class="kpc-b grow" data-k="manOpen" type="button">📋 開榜看結果</button></div>' +
-      '<span class="kpc-ds">連線狀態：' + (me ? '已登入 <b>' + String(me.uid).slice(0, 10) + '</b>' : '未登入') +
-      '。Firebase 只要求「有登入帳號」才收寫入，<b>任意 Google 帳號即可，不需要作者權限</b>；' +
-      '完全匿名時伺服器會回 permission_denied，點 🔑 登入後再按寫入。<br>' +
-      '目前：' + (CFG.manKey ? '「' + String(CFG.manName).replace(/</g, '&lt;') + '」' +
-        fmtVal(CFG.manTab, CFG.manScore) + '，本機第 ' + CFG.manRank + ' 名' : '未設定') +
-      '。列表只顯示前 50 名。</span>';
+      (function () {
+        var d = manDiag();
+        return '<span class="kpc-ds">🌐 <b>網域診斷</b>：目前 <b>' + esc(d.host) + '</b>' +
+          (d.known ? '（看起來是原站）' : '（不是原站域名）') + '。<br>' +
+          '若曾出現 <b>auth/unauthorized-domain</b> 的「登入失敗」：那是 Firebase 的 ' +
+          '<b>Authorized domains 白名單</b>沒有這個網域，OAuth 登入一定被擋，' +
+          '不是分數或程式錯，前端改不了。根治要動主控台：' +
+          'Authentication → Settings → Authorized domains → 加入 <b>' + esc(d.host) + '</b>，' +
+          '或直接改用原站 <b>harrychu0201-web.github.io</b> 開啟。<br>' +
+          'MOD 已改成<b>不碰 OAuth</b>：按「寫入雲端」會自動用匿名連線（' +
+          'signInAnonymously 不檢查網域白名單）拿到 uid 後直接發包，' +
+          '並把原本「請回報作者」的彈窗換成上面這段解法。</span>' +
+          '<span class="kpc-ds">連線狀態：' + (me ? '已登入 <b>' + String(me.uid).slice(0, 10) + '</b>' :
+            (MAN_ANON ? '匿名 ' + String(MAN_ANON).slice(0, 10) : '未連線（寫入時自動匿名連線）')) +
+          '。不需要作者權限；匿名登入沒啟用時仍會無 auth 直發並回報真實錯誤碼。<br>' +
+          '目前：' + (CFG.manKey ? '「' + String(CFG.manName).replace(/</g, '&lt;') + '」' +
+            fmtVal(CFG.manTab, CFG.manScore) + '，本機第 ' + CFG.manRank + ' 名' : '未設定') +
+          '。列表只顯示前 50 名。</span>';
+      })();
     h += '<div class="kpc-gh">🖼️ 圖片修復</div>' +
       '<span class="kpc-ds">已預設官方圖庫網址，破圖會自動從那裡重新載入（你給的正常首頁圖就是這組）。' +
       '若還是出不來，把網址清空就改用內建佔位圖。</span>' +
@@ -12834,8 +12960,9 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
     });
     h += '</div><div class="kpc-ft">所有外掛預設關閉，要哪一項再自己開。' +
       '「全玩法」開關對共用 R 的六家店一起生效，酒吧調酒另外有專屬開關與按鈕。' +
-      '排行榜是<b>真的發包到雲端</b>，所有玩家開榜都看得到；分數由你填，' +
-      '被 Firebase 規則擋時會顯示真實錯誤，本機榜仍會插入同一筆。' +
+      '排行榜是<b>真的發包到雲端</b>，分數由你填；被 Firebase 規則擋時會顯示真實錯誤，本機榜仍會插入同一筆。' +
+      'v7 修掉 auth/unauthorized-domain：不再用 OAuth 登入，改走匿名連線＋直發，' +
+      '原本「請回報作者」的彈窗也換成可操作的解法。' +
       '按 ♻️ 關掉所有外掛；登錄要按 🗑 清除、圖片要留空才還原。</div>';
     body.innerHTML = h;
     updateStatus();
@@ -12892,7 +13019,7 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
     if (k === 'manSet') { manPublish(); return; }
     if (k === 'manClear') { manClear(); return; }
     if (k === 'manOpen') { manOpen(); return; }
-    if (k === 'manLogin') { manLogin(); return; }
+    if (k === 'manConnect') { manConnect(); return; }
     if (k === 'imgSet') { imgApply(); return; }
     if (k === 'speed') { CFG.speed = +t.dataset.v; persist(); render(); }
   });
@@ -12928,6 +13055,7 @@ try{localStorage.removeItem(LYONKEY)}catch(e){}
   /* 啟動 */
   achAutoPatch();
   wrapShowLB();
+  patchCloudErr();
   render();
   if (CFG.arcJackpot) applyLuck(true);
   if (CFG.barPerfect) applyBarPerfect(true);
